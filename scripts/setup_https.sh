@@ -1,6 +1,8 @@
 #!/bin/bash
 set -ex
+set +x
 source .env
+set -x
 
 # Rutas de los certificados
 CERT_KEY="/etc/ssl/private/wordpress.key"

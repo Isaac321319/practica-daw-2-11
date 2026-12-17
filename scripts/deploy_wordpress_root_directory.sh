@@ -1,119 +1,68 @@
 #!/bin/bash
 set -ex
+cd "$(dirname "$0")"
+set +x  # Ocultar las contraseñas
 source .env
+: "${WORDPRESS_DB_NAME:?}" "${WORDPRESS_DB_USER:?}" "${WORDPRESS_DB_PASSWORD:?}"
+: "${WORDPRESS_DB_HOST:?}" "${IP_CLIENTE_MYSQL:?}" "${IP_ADMIN:?}"
+set -x
 
-# Comprobar variables necesarias
-: "${WORDPRESS_DB_NAME:?Falta WORDPRESS_DB_NAME}"
-: "${WORDPRESS_DB_USER:?Falta WORDPRESS_DB_USER}"
-: "${WORDPRESS_DB_PASSWORD:?Falta WORDPRESS_DB_PASSWORD}"
-: "${WORDPRESS_DB_HOST:?Falta WORDPRESS_DB_HOST}"
-: "${IP_CLIENTE_MYSQL:?Falta IP_CLIENTE_MYSQL}"
+ROOT_DIR=/var/www/html
+WORDPRESS_DIR="$ROOT_DIR"
+TEMP=$(mktemp -d /tmp/wordpress.XXXXXXXX)
+trap 'rm -rf "$TEMP"' EXIT
+test -r ../htaccess/.htaccess
+test -r ../htaccess/wp-admin.htaccess
 
-# Directorio de instalación
-WORDPRESS_DIR="/var/www/html"
-
-echo "=== Descargando WordPress ==="
-
-curl -fsSL https://wordpress.org/latest.tar.gz \
-    -o /tmp/latest.tar.gz
-
-echo "=== Descomprimiendo WordPress ==="
-
-tar -xzf /tmp/latest.tar.gz -C /tmp
-
-echo "=== Copiando WordPress a /var/www/html ==="
-
-mkdir -p "$WORDPRESS_DIR"
-cp -a /tmp/wordpress/. "$WORDPRESS_DIR/"
-
-echo "=== Creando base de datos ==="
-
-mysql -u root <<EOF
-CREATE DATABASE IF NOT EXISTS $WORDPRESS_DB_NAME
-CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-EOF
-
-echo "=== Creando usuario MySQL ==="
-
-mysql -u root <<EOF
-CREATE USER IF NOT EXISTS '$WORDPRESS_DB_USER'@'$IP_CLIENTE_MYSQL'
-IDENTIFIED BY '$WORDPRESS_DB_PASSWORD';
-
-GRANT ALL PRIVILEGES ON $WORDPRESS_DB_NAME.*
-TO '$WORDPRESS_DB_USER'@'$IP_CLIENTE_MYSQL';
-
-FLUSH PRIVILEGES;
-EOF
-
-echo "=== Configurando wp-config.php ==="
-
-# Crear wp-config.php solamente si todavía no existe
-if [ ! -f "$WORDPRESS_DIR/wp-config.php" ]; then
-
-    cp "$WORDPRESS_DIR/wp-config-sample.php" \
-       "$WORDPRESS_DIR/wp-config.php"
-
-    # Escapar caracteres especiales para sed
-    escape_sed() {
-        printf '%s' "$1" | sed 's/[\\&|]/\\&/g'
-    }
-
-    DB_NAME_ESCAPED=$(escape_sed "$WORDPRESS_DB_NAME")
-    DB_USER_ESCAPED=$(escape_sed "$WORDPRESS_DB_USER")
-    DB_PASSWORD_ESCAPED=$(escape_sed "$WORDPRESS_DB_PASSWORD")
-    DB_HOST_ESCAPED=$(escape_sed "$WORDPRESS_DB_HOST")
-
-    # Sustituir los datos de conexión
-    sed -i "s|database_name_here|$DB_NAME_ESCAPED|" \
-        "$WORDPRESS_DIR/wp-config.php"
-
-    sed -i "s|username_here|$DB_USER_ESCAPED|" \
-        "$WORDPRESS_DIR/wp-config.php"
-
-    sed -i "s|password_here|$DB_PASSWORD_ESCAPED|" \
-        "$WORDPRESS_DIR/wp-config.php"
-
-    sed -i "s|localhost|$DB_HOST_ESCAPED|" \
-        "$WORDPRESS_DIR/wp-config.php"
-
-    echo "=== Generando nuevas security keys ==="
-
-    # Eliminar las claves de ejemplo
-    sed -i '/AUTH_KEY/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/SECURE_AUTH_KEY/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/LOGGED_IN_KEY/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/NONCE_KEY/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/AUTH_SALT/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/SECURE_AUTH_SALT/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/LOGGED_IN_SALT/d' "$WORDPRESS_DIR/wp-config.php"
-    sed -i '/NONCE_SALT/d' "$WORDPRESS_DIR/wp-config.php"
-
-    # Descargar claves de seguridad de WordPress
-    SECURITY_KEYS=$(curl -fsSL \
-        https://api.wordpress.org/secret-key/1.1/salt/)
-
-    # Convertir salt en una sola línea y sustituir /
-    SECURITY_KEYS=$(echo "$SECURITY_KEYS" | tr '\n' ' ' | tr / _)
-
-    # Insertar las nuevas claves
-    sed -i "/@-/a $SECURITY_KEYS" "$WORDPRESS_DIR/wp-config.php"
-
-else
-    echo "wp-config.php ya existe. Se conserva la configuración actual."
+# Descargar WordPress solo en la primera instalación
+if [ ! -f "$WORDPRESS_DIR/wp-settings.php" ]; then
+    curl -fsSL https://wordpress.org/latest.tar.gz -o "$TEMP/latest.tar.gz"
+    tar -xzf "$TEMP/latest.tar.gz" -C "$TEMP"
+    mkdir -p "$WORDPRESS_DIR"
+    cp -an "$TEMP/wordpress/." "$WORDPRESS_DIR/"
 fi
 
-echo "=== Configurando propietario y permisos ==="
+# Crear la base de datos y el usuario sin borrar los datos
+set +x
+mysql -u root <<SQL
+CREATE DATABASE IF NOT EXISTS \`$WORDPRESS_DB_NAME\`
+    CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '$WORDPRESS_DB_USER'@'$IP_CLIENTE_MYSQL'
+    IDENTIFIED BY '$WORDPRESS_DB_PASSWORD';
+GRANT ALL PRIVILEGES ON \`$WORDPRESS_DB_NAME\`.*
+    TO '$WORDPRESS_DB_USER'@'$IP_CLIENTE_MYSQL';
+SQL
 
-chown -R www-data:www-data "$WORDPRESS_DIR"
+# Crear wp-config.php solo si todavía no existe
+if [ ! -f "$WORDPRESS_DIR/wp-config.php" ]; then
+    CONFIG="$TEMP/wp-config.php"
+    cp "$WORDPRESS_DIR/wp-config-sample.php" "$CONFIG"
+    sed -i -f - "$CONFIG" <<SED
+s|database_name_here|$WORDPRESS_DB_NAME|
+s|username_here|$WORDPRESS_DB_USER|
+s|password_here|$WORDPRESS_DB_PASSWORD|
+/DB_HOST/s|localhost|$WORDPRESS_DB_HOST|
+SED
 
-find "$WORDPRESS_DIR" -type d -exec chmod 755 {} \;
-find "$WORDPRESS_DIR" -type f -exec chmod 644 {} \;
+    # Sustituir las claves de ejemplo por las de WordPress
+    curl -fsSL https://api.wordpress.org/secret-key/1.1/salt/ -o "$TEMP/keys"
+    test -s "$TEMP/keys"
+    sed -i '/^define.*_KEY\|^define.*_SALT/d' "$CONFIG"
+    sed -i "/@-/r $TEMP/keys" "$CONFIG"
+    install -m 640 "$CONFIG" "$WORDPRESS_DIR/wp-config.php"
+fi
+set -x
+# A6. Restringir el acceso a la administración
+sed "s/IP_ADMIN_HERE/$IP_ADMIN/g" ../htaccess/.htaccess > "$ROOT_DIR/.htaccess"
+sed "s/IP_ADMIN_HERE/$IP_ADMIN/g" ../htaccess/wp-admin.htaccess \
+    > "$WORDPRESS_DIR/wp-admin/.htaccess"
 
+# Propietario y permisos
+chown -R www-data:www-data "$ROOT_DIR"
+find "$ROOT_DIR" -type d -exec chmod 755 {} +
+find "$ROOT_DIR" -type f ! -name wp-config.php -exec chmod 644 {} +
 chmod 640 "$WORDPRESS_DIR/wp-config.php"
 
-echo "=== Reiniciando Apache ==="
-
+apache2ctl configtest
 systemctl restart apache2
-
-echo "=== Instalación de WordPress completada ==="
-
+echo "WordPress instalado en $WORDPRESS_DIR"
